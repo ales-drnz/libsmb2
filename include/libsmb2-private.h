@@ -178,6 +178,8 @@ struct smb2_context {
         int timeout;
         /* When we last received bytes, to time out a stalled reply */
         time_t last_read;
+        /* smb2_read_from_socket() left something in the socket */
+        uint8_t read_more;
 
 #ifdef HAVE_LIBQUIC
         /* "quic" URL argument: SMB2 over QUIC (MS-SMB2 2.1) using the

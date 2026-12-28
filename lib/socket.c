@@ -1365,10 +1365,45 @@ static ssize_t smb2_readv_from_socket(struct smb2_context *smb2,
         return rc;
 }
 
-static int
-smb2_read_from_socket(struct smb2_context *smb2)
+/* The most bytes the pdus we can read now have, with those already read of
+ * the first one, or SIZE_MAX where the socket does not tell. */
+static size_t
+smb2_bytes_in_socket(struct smb2_context *smb2 _U_)
 {
+#ifdef HAVE_LIBQUIC
+        if (smb2->quic) {
+                return SIZE_MAX;
+        }
+#endif
+        {
+#if defined(_WIN32) || defined(_XBOX)
+                unsigned long len = 0;
+
+                if (ioctlsocket(smb2->fd, FIONREAD, &len) == 0) {
+                        return smb2->in.num_done + len;
+                }
+#elif defined(FIONREAD) && \
+        (defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || \
+         defined(__NetBSD__) || defined(__OpenBSD__))
+                int len = 0;
+
+                if (ioctl(smb2->fd, FIONREAD, &len) == 0 && len >= 0) {
+                        return smb2->in.num_done + len;
+                }
+#endif
+        }
+        return SIZE_MAX;
+}
+
+/* Read until the socket is empty, or until we are between two pdus and have
+ * read more than max bytes. */
+static int
+smb2_read_from_socket(struct smb2_context *smb2, size_t max)
+{
+        size_t done = 0;
         int count;
+
+        smb2->read_more = 0;
 
         while(1) {
                 /* A callback closed the connection: whoever did set the
@@ -1377,6 +1412,11 @@ smb2_read_from_socket(struct smb2_context *smb2)
                  */
                 if (!SMB2_VALID_SOCKET(smb2->fd)) {
                         return -1;
+                }
+                if (done > max) {
+                        /* Only if there is more: the timeouts wait for it */
+                        smb2->read_more = smb2_bytes_in_socket(smb2) > 0;
+                        return 0;
                 }
                 /* initialize the input vectors to the spl and the header
                  * which are both static data in the smb2 context.
@@ -1402,6 +1442,7 @@ smb2_read_from_socket(struct smb2_context *smb2)
                 if (count) {
                         return count;
                 }
+                done += smb2->spl;
         }
 }
 
@@ -1537,7 +1578,7 @@ smb2_service_fd(struct smb2_context *smb2, t_socket fd, int revents)
                 if (!was_connected || !smb2_rdma_connected(smb2)) {
                         goto out;
                 }
-                if (smb2_read_from_socket(smb2) != 0) {
+                if (smb2_read_from_socket(smb2, SIZE_MAX) != 0) {
                         ret = -1;
                         goto out;
                 }
@@ -1560,7 +1601,7 @@ smb2_service_fd(struct smb2_context *smb2, t_socket fd, int revents)
 
                 /* Replies that arrived before the error, as for POLLHUP */
                 if (revents & POLLIN && SMB2_VALID_SOCKET(smb2->fd)) {
-                        if (smb2_read_from_socket(smb2) != 0) {
+                        if (smb2_read_from_socket(smb2, SIZE_MAX) != 0) {
                                 ret = -1;
                                 goto out;
                         }
@@ -1637,7 +1678,7 @@ smb2_service_fd(struct smb2_context *smb2, t_socket fd, int revents)
                  * callers before the failure is reported.
                  */
                 if (revents & POLLIN && SMB2_VALID_SOCKET(smb2->fd)) {
-                        if (smb2_read_from_socket(smb2) != 0) {
+                        if (smb2_read_from_socket(smb2, SIZE_MAX) != 0) {
                                 ret = -1;
                                 goto out;
                         }
@@ -1692,7 +1733,11 @@ smb2_service_fd(struct smb2_context *smb2, t_socket fd, int revents)
         }
 
         if (revents & POLLIN) {
-                if (smb2_read_from_socket(smb2) != 0) {
+                /* A server can send as fast as we read. What came after we
+                 * were called is left to the next call, and an edge
+                 * triggered poll reports it too. */
+                if (smb2_read_from_socket(smb2,
+                                          smb2_bytes_in_socket(smb2)) != 0) {
                         ret = -1;
                         goto out;
                 }

@@ -1282,6 +1282,11 @@ void smb2_timeout_pdus(struct smb2_context *smb2)
         struct smb2_pdu *pdu, *next;
         time_t t = time(NULL);
 
+        /* The replies that we have yet to read are not late */
+        if (smb2->read_more) {
+                return;
+        }
+
         pdu = smb2->outqueue;
         while (pdu) {
                 next = pdu->next;
