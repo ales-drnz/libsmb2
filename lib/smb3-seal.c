@@ -72,11 +72,13 @@ static const char xfer[4] = {0xFD, 'S', 'M', 'B'};
 #include <limits.h>
 #include <openssl/evp.h>
 
-static int smb3_aesgcm(int enc, uint16_t cypher, uint8_t *key, uint8_t nonce[12], uint8_t aad[32],
+/* Encrypts the vectors of the compound at pdu into p, or decrypts p in place
+ * when pdu is NULL. */
+static int smb3_aesgcm(struct smb2_pdu *pdu, uint16_t cypher, uint8_t *key, uint8_t nonce[12], uint8_t aad[32],
                        uint8_t *p, size_t plen, uint8_t tag[16])
 {
         EVP_CIPHER_CTX *ctx;
-        int outl, rc = -1;
+        int i, outl, enc = pdu != NULL, rc = -1;
 
         if (plen > INT_MAX) {
                 return -1;
@@ -87,10 +89,21 @@ static int smb3_aesgcm(int enc, uint16_t cypher, uint8_t *key, uint8_t nonce[12]
         }
         if (EVP_CipherInit_ex(ctx, cypher == SMB2_ENCRYPTION_AES_256_GCM ? EVP_aes_256_gcm() : EVP_aes_128_gcm(),
                               NULL, key, nonce, enc) != 1 ||
-            EVP_CipherUpdate(ctx, NULL, &outl, aad, 32) != 1 ||
-            EVP_CipherUpdate(ctx, p, &outl, p, (int)plen) != 1 ||
-            (!enc && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, tag) != 1) ||
-            EVP_CipherFinal_ex(ctx, p + outl, &outl) != 1 ||
+            EVP_CipherUpdate(ctx, NULL, &outl, aad, 32) != 1) {
+                goto out;
+        }
+        for (; pdu; pdu = pdu->next_compound) {
+                for (i = 0; i < pdu->out.niov; i++) {
+                        if (EVP_CipherUpdate(ctx, p, &outl, pdu->out.iov[i].buf,
+                                             (int)pdu->out.iov[i].len) != 1) {
+                                goto out;
+                        }
+                        p += outl;
+                }
+        }
+        if ((!enc && (EVP_CipherUpdate(ctx, p, &outl, p, (int)plen) != 1 ||
+                      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, tag) != 1)) ||
+            EVP_CipherFinal_ex(ctx, p, &outl) != 1 ||
             (enc && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, tag) != 1)) {
                 goto out;
         }
@@ -140,11 +153,13 @@ smb3_encrypt_pdu(struct smb2_context *smb2,
                         spl += (uint32_t)tmp_pdu->out.iov[i].len;
                 }
         }
-        pdu->crypt = calloc(spl, sizeof(uint8_t));
+        pdu->crypt = malloc(spl);
         if (pdu->crypt == NULL) {
                 smb2_set_error(smb2, "Failed to allocate the sealed PDU");
                 return -1;
         }
+        /* everything after the transform header is written below */
+        memset(pdu->crypt, 0, 52);
 
         memcpy(&pdu->crypt[0], xfer, 4);
         /*
@@ -172,18 +187,21 @@ smb3_encrypt_pdu(struct smb2_context *smb2,
                 memcpy(&pdu->crypt[44], &session_id_le, 8);
         }
 
-        spl = 52;  /* transform header */
-        for (tmp_pdu = pdu; tmp_pdu; tmp_pdu = tmp_pdu->next_compound) {
-                for (i = 0; i < tmp_pdu->out.niov; i++) {
-                        memcpy(&pdu->crypt[spl], tmp_pdu->out.iov[i].buf,
-                               tmp_pdu->out.iov[i].len);
-                        spl += (uint32_t)tmp_pdu->out.iov[i].len;
+        /* AES-GCM encrypts from the vectors, AES-CCM in place */
+        if (!SMB3_GCM(smb2)) {
+                spl = 52;  /* transform header */
+                for (tmp_pdu = pdu; tmp_pdu; tmp_pdu = tmp_pdu->next_compound) {
+                        for (i = 0; i < tmp_pdu->out.niov; i++) {
+                                memcpy(&pdu->crypt[spl], tmp_pdu->out.iov[i].buf,
+                                       tmp_pdu->out.iov[i].len);
+                                spl += (uint32_t)tmp_pdu->out.iov[i].len;
+                        }
                 }
         }
 
 #ifdef HAVE_OPENSSL
         if (SMB3_GCM(smb2)) {
-                rc = smb3_aesgcm(1, smb2->cypher, SEAL_KEY(smb2), &pdu->crypt[20],
+                rc = smb3_aesgcm(pdu, smb2->cypher, SEAL_KEY(smb2), &pdu->crypt[20],
                                  &pdu->crypt[20], &pdu->crypt[52], spl - 52, &pdu->crypt[4]);
         } else
 #endif
@@ -212,7 +230,7 @@ smb3_do_decrypt_pdu(struct smb2_context *smb2)
 
 #ifdef HAVE_OPENSSL
         if (SMB3_GCM(smb2)) {
-                rc = smb3_aesgcm(0, smb2->cypher, UNSEAL_KEY(smb2), &hdr[20], &hdr[20],
+                rc = smb3_aesgcm(NULL, smb2->cypher, UNSEAL_KEY(smb2), &hdr[20], &hdr[20],
                                  data->buf, data->len, &hdr[4]);
         } else
 #endif
